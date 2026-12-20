@@ -1,0 +1,120 @@
+plugins {
+    id 'eclipse'
+    id 'idea'
+    id 'net.minecraftforge.gradle' version '[6.0,6.2)'
+    id 'org.spongepowered.mixin' version '0.7.+'
+}
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = 'slopstrocity-forge'
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+
+minecraft {
+    mappings channel: mapping_channel, version: mapping_version
+    copyIdeResources = true
+    accessTransformer = file('src/main/resources/META-INF/accesstransformer.cfg')
+
+    runs {
+        configureEach {
+            workingDirectory project.file('run')
+            property 'forge.logging.markers', 'REGISTRIES'
+            property 'forge.logging.console.level', 'debug'
+            property 'mixin.env.remapRefMap', 'true'
+            property 'mixin.env.refMapRemappingFile', "${projectDir}/build/createSrgToMcp/output.srg"
+
+            mods {
+                "${mod_id}" {
+                    source sourceSets.main
+                }
+            }
+        }
+
+        client {
+        }
+
+        server {
+            args '--nogui'
+        }
+    }
+}
+
+mixin {
+    add sourceSets.main, "${mod_id}.refmap.json"
+    config "${mod_id}.mixins.json"
+}
+
+dependencies {
+    minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+}
+
+tasks.named('processResources', ProcessResources).configure {
+    filteringCharset = 'UTF-8'
+    var replaceProperties = [
+            minecraft_version: minecraft_version, minecraft_version_range: minecraft_version_range,
+            forge_version: forge_version, forge_version_range: forge_version_range,
+            loader_version_range: loader_version_range,
+            mod_id: mod_id, mod_name: mod_name, mod_license: mod_license, mod_version: mod_version,
+            mod_authors: mod_authors, mod_description: mod_description,
+    ]
+    inputs.properties replaceProperties
+
+    filesMatching(['META-INF/mods.toml', 'pack.mcmeta']) {
+        expand replaceProperties + [project: project]
+    }
+}
+
+tasks.named('jar', Jar).configure {
+    manifest {
+        attributes([
+                'MixinConfigs': "${mod_id}.mixins.json"
+        ])
+    }
+    from('LICENSE') {
+        rename { "LICENSE_${mod_id}" }
+    }
+    finalizedBy 'reobfJar'
+}
+
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+def normalizeJarEntries(File jarFile) {
+    def entryTime = java.time.LocalDateTime.of(1980, 2, 1, 0, 0)
+    def leading = ['META-INF/', 'META-INF/MANIFEST.MF']
+    def temp = new File(jarFile.parentFile, jarFile.name + '.tmp')
+    new java.util.zip.ZipFile(jarFile).withCloseable { zip ->
+        def entries = zip.entries().toList().sort { a, b ->
+            def ia = leading.indexOf(a.name)
+            def ib = leading.indexOf(b.name)
+            (ia < 0 ? leading.size() : ia) <=> (ib < 0 ? leading.size() : ib) ?: a.name <=> b.name
+        }
+        new java.util.zip.ZipOutputStream(new FileOutputStream(temp)).withCloseable { out ->
+            entries.each { entry ->
+                def bytes = zip.getInputStream(entry).withCloseable { it.bytes }
+                if (entry.name == 'META-INF/MANIFEST.MF') {
+                    bytes = new String(bytes, 'UTF-8').replace('\r\n', '\n').getBytes('UTF-8')
+                }
+                def copy = new java.util.zip.ZipEntry(entry.name)
+                copy.timeLocal = entryTime
+                out.putNextEntry(copy)
+                out.write(bytes)
+                out.closeEntry()
+            }
+        }
+    }
+    java.nio.file.Files.move(temp.toPath(), jarFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+}
+
+tasks.matching { it.name == 'reobfJar' }.configureEach {
+    doLast {
+        normalizeJarEntries(tasks.named('jar', Jar).get().archiveFile.get().asFile)
+    }
+}
